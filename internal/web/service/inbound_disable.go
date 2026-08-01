@@ -10,6 +10,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"gorm.io/gorm"
@@ -267,11 +268,22 @@ func (s *InboundService) markClientsDisabledInSettings(tx *gorm.DB, inboundID in
 }
 
 // disableRemoteClients flips the clients off in the inbound's stored settings
-// and pushes the updated inbound to its node, which applies it to its own
-// running Xray. That push is the whole reconcile — restarting the node's Xray
-// afterwards would drop every live connection on the node for nothing (#5740).
+// and updates only those users on the node. A full inbound update removes and
+// re-adds the Xray handler, disconnecting every unrelated user on that inbound.
 func (s *InboundService) disableRemoteClients(tx *gorm.DB, inboundID int, emails map[string]struct{}) error {
 	oldSnapshot, ib, err := s.markClientsDisabledInSettings(tx, inboundID, emails)
+	if err != nil {
+		return err
+	}
+	oldClients, err := ParseInboundSettingsClients(oldSnapshot.Settings)
+	if err != nil {
+		return err
+	}
+	oldEnabled := make(map[string]bool, len(oldClients))
+	for _, client := range oldClients {
+		oldEnabled[client.Email] = client.Enable
+	}
+	newClients, err := ParseInboundSettingsClients(ib.Settings)
 	if err != nil {
 		return err
 	}
@@ -280,8 +292,23 @@ func (s *InboundService) disableRemoteClients(tx *gorm.DB, inboundID int, emails
 	if err != nil {
 		return err
 	}
-	if err := rt.UpdateInbound(context.Background(), oldSnapshot, ib); err != nil {
-		return err
+	changed := false
+	for _, client := range newClients {
+		if _, targeted := emails[client.Email]; !targeted || !oldEnabled[client.Email] || client.Enable {
+			continue
+		}
+		changed = true
+		if err := rt.UpdateUser(context.Background(), ib, client.Email, client); err != nil {
+			if ib.NodeID != nil {
+				_ = (&NodeService{}).MarkNodeDirtyTx(tx, *ib.NodeID)
+			}
+			return err
+		}
+	}
+	if changed {
+		if remote, ok := rt.(*runtime.Remote); ok {
+			remote.AdvancePushedInbound(oldSnapshot, ib)
+		}
 	}
 	return nil
 }

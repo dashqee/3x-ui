@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,9 +82,10 @@ type Remote struct {
 
 	mu            sync.RWMutex
 	remoteIDByTag map[string]int
-	// pushedFP holds the fingerprint of the last inbound wire payload successfully
-	// pushed, keyed by panel-side tag, so reconcile can skip re-sending an
-	// unchanged inbound. Guarded by mu; dropped with the Remote on node config change.
+	remoteByTag   map[string]*model.Inbound
+	// pushedFP holds fingerprints learned from the node's inbound list or from a
+	// successful push, so reconcile can skip re-sending an unchanged inbound.
+	// Guarded by mu; dropped with the Remote on node config change.
 	pushedFP map[string]string
 	// supportsZstd is learned from the node's X-3x-Node-Caps response header; once
 	// seen, config pushes to this node are zstd-compressed. Old nodes never set
@@ -109,6 +112,7 @@ func NewRemote(n *model.Node, r NodeEgressResolver) *Remote {
 	return &Remote{
 		node:           n,
 		remoteIDByTag:  make(map[string]int),
+		remoteByTag:    make(map[string]*model.Inbound),
 		pushedFP:       make(map[string]string),
 		egressResolver: r,
 	}
@@ -346,8 +350,52 @@ func (r *Remote) cacheSet(tag string, id int) {
 func (r *Remote) cacheDel(tag string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.remoteIDByTag, tag)
-	delete(r.pushedFP, tag)
+	for _, key := range r.tagAliases(tag) {
+		delete(r.remoteIDByTag, key)
+		delete(r.remoteByTag, key)
+		delete(r.pushedFP, key)
+	}
+}
+
+func (r *Remote) tagAliases(tag string) []string {
+	prefix := nodeInboundTagPrefix(r.node.Id)
+	if stripped, found := strings.CutPrefix(tag, prefix); found {
+		return []string{tag, stripped}
+	}
+	return []string{tag, prefix + tag}
+}
+
+func (r *Remote) cacheGetFingerprint(tag string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, key := range r.tagAliases(tag) {
+		if fp, ok := r.pushedFP[key]; ok {
+			return fp, true
+		}
+	}
+	return "", false
+}
+
+func (r *Remote) cacheGetRemoteInbound(tag string) (*model.Inbound, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, key := range r.tagAliases(tag) {
+		if ib, ok := r.remoteByTag[key]; ok && ib != nil {
+			copy := *ib
+			return &copy, true
+		}
+	}
+	return nil, false
+}
+
+func (r *Remote) cacheRemoteInbound(ib *model.Inbound) {
+	if ib == nil {
+		return
+	}
+	copy := *ib
+	r.mu.Lock()
+	r.remoteByTag[ib.Tag] = &copy
+	r.mu.Unlock()
 }
 
 func (r *Remote) ListRemoteTags(ctx context.Context) ([]string, error) {
@@ -380,22 +428,26 @@ func (r *Remote) refreshRemoteIDs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var list []struct {
-		Id  int    `json:"id"`
-		Tag string `json:"tag"`
-	}
+	var list []*model.Inbound
 	if err := json.Unmarshal(env.Obj, &list); err != nil {
 		return fmt.Errorf("decode inbound list: %w", err)
 	}
 	next := make(map[string]int, len(list))
+	nextInbounds := make(map[string]*model.Inbound, len(list))
+	nextFP := make(map[string]string, len(list))
 	for _, ib := range list {
-		if ib.Tag == "" {
+		if ib == nil || ib.Tag == "" {
 			continue
 		}
 		next[ib.Tag] = ib.Id
+		copy := *ib
+		nextInbounds[ib.Tag] = &copy
+		nextFP[ib.Tag] = wireFingerprint(wireInbound(ib, r.node.Id))
 	}
 	r.mu.Lock()
 	r.remoteIDByTag = next
+	r.remoteByTag = nextInbounds
+	r.pushedFP = nextFP
 	r.mu.Unlock()
 	return nil
 }
@@ -415,6 +467,7 @@ func (r *Remote) AddInbound(ctx context.Context, ib *model.Inbound) error {
 			r.cacheSet(created.Tag, created.Id)
 		}
 	}
+	r.cacheRemoteInbound(ib)
 	r.recordPushedInbound(ib)
 	return nil
 }
@@ -432,10 +485,110 @@ func (r *Remote) DelInbound(ctx context.Context, ib *model.Inbound) error {
 	return nil
 }
 
+type inboundClientDelta struct {
+	add    []model.Client
+	update []model.Client
+	delete []string
+}
+
+func splitInboundClients(ib *model.Inbound, remoteNodeID int) (string, map[string]model.Client, bool) {
+	if ib == nil {
+		return "", nil, false
+	}
+	wire := wireInbound(ib, remoteNodeID)
+	settings := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(wire.Get("settings")), &settings); err != nil {
+		return "", nil, false
+	}
+	var clients []model.Client
+	if raw, ok := settings["clients"]; ok {
+		if err := json.Unmarshal(raw, &clients); err != nil {
+			return "", nil, false
+		}
+	}
+	byEmail := make(map[string]model.Client, len(clients))
+	for _, client := range clients {
+		if client.Email == "" {
+			return "", nil, false
+		}
+		if _, duplicate := byEmail[client.Email]; duplicate {
+			return "", nil, false
+		}
+		byEmail[client.Email] = client
+	}
+	delete(settings, "clients")
+	settingsJSON, err := json.Marshal(settings)
+	if err != nil {
+		return "", nil, false
+	}
+	wire.Set("settings", string(settingsJSON))
+	return wire.Encode(), byEmail, true
+}
+
+func clientOnlyInboundDelta(oldIb, newIb *model.Inbound, remoteNodeID int) (inboundClientDelta, bool) {
+	oldWire, oldClients, oldOK := splitInboundClients(oldIb, remoteNodeID)
+	newWire, newClients, newOK := splitInboundClients(newIb, remoteNodeID)
+	if !oldOK || !newOK || oldWire != newWire {
+		return inboundClientDelta{}, false
+	}
+
+	delta := inboundClientDelta{}
+	for email, oldClient := range oldClients {
+		newClient, exists := newClients[email]
+		switch {
+		case !exists:
+			delta.delete = append(delta.delete, email)
+		case !reflect.DeepEqual(oldClient, newClient):
+			delta.update = append(delta.update, newClient)
+		}
+	}
+	for email, newClient := range newClients {
+		if _, exists := oldClients[email]; !exists {
+			delta.add = append(delta.add, newClient)
+		}
+	}
+	sort.Strings(delta.delete)
+	sort.Slice(delta.add, func(i, j int) bool { return delta.add[i].Email < delta.add[j].Email })
+	sort.Slice(delta.update, func(i, j int) bool { return delta.update[i].Email < delta.update[j].Email })
+	return delta, true
+}
+
+func (d inboundClientDelta) empty() bool {
+	return len(d.add) == 0 && len(d.update) == 0 && len(d.delete) == 0
+}
+
+func (r *Remote) applyClientOnlyInboundUpdate(ctx context.Context, oldIb, newIb *model.Inbound, requireChange bool) (bool, bool, error) {
+	delta, clientOnly := clientOnlyInboundDelta(oldIb, newIb, r.node.Id)
+	if !clientOnly || (requireChange && delta.empty()) {
+		return false, false, nil
+	}
+	for _, email := range delta.delete {
+		if err := r.DeleteUser(ctx, oldIb, email); err != nil {
+			return true, true, err
+		}
+	}
+	for _, client := range delta.add {
+		if err := r.AddClient(ctx, newIb, client); err != nil {
+			return true, true, err
+		}
+	}
+	for _, client := range delta.update {
+		if err := r.UpdateUser(ctx, newIb, client.Email, client); err != nil {
+			return true, true, err
+		}
+	}
+	r.cacheRemoteInbound(newIb)
+	r.recordPushedInbound(newIb)
+	return true, !delta.empty(), nil
+}
+
 func (r *Remote) UpdateInbound(ctx context.Context, oldIb, newIb *model.Inbound) error {
 	id, err := r.resolveRemoteID(ctx, oldIb.Tag)
 	if err != nil {
 		return r.AddInbound(ctx, newIb)
+	}
+	if handled, _, deltaErr := r.applyClientOnlyInboundUpdate(ctx, oldIb, newIb, true); handled {
+		return deltaErr
 	}
 	payload := wireInbound(newIb, r.node.Id)
 	if _, err := r.do(ctx, http.MethodPost, "panel/api/inbounds/update/"+strconv.Itoa(id), payload); err != nil {
@@ -445,6 +598,7 @@ func (r *Remote) UpdateInbound(ctx context.Context, oldIb, newIb *model.Inbound)
 		r.cacheDel(oldIb.Tag)
 	}
 	r.cacheSet(newIb.Tag, id)
+	r.cacheRemoteInbound(newIb)
 	r.recordPushedInbound(newIb)
 	return nil
 }
@@ -457,11 +611,15 @@ func (r *Remote) UpdateInbound(ctx context.Context, oldIb, newIb *model.Inbound)
 func (r *Remote) ReconcileInbound(ctx context.Context, ib *model.Inbound, existsOnNode bool) (bool, error) {
 	fp := wireFingerprint(wireInbound(ib, r.node.Id))
 	if existsOnNode {
-		r.mu.RLock()
-		prev, ok := r.pushedFP[ib.Tag]
-		r.mu.RUnlock()
+		prev, ok := r.cacheGetFingerprint(ib.Tag)
 		if ok && prev == fp {
 			return false, nil
+		}
+		if remoteIb, found := r.cacheGetRemoteInbound(ib.Tag); found {
+			handled, changed, err := r.applyClientOnlyInboundUpdate(ctx, remoteIb, ib, false)
+			if handled {
+				return changed, err
+			}
 		}
 	}
 	if err := r.UpdateInbound(ctx, ib, ib); err != nil {
@@ -470,8 +628,8 @@ func (r *Remote) ReconcileInbound(ctx context.Context, ib *model.Inbound, exists
 	return true, nil
 }
 
-// recordPushedInbound stamps the fingerprint after a full-payload push — the
-// only operation that proves the node holds the entire wire payload.
+// recordPushedInbound stamps the fingerprint after a successful full-payload
+// push or a complete client-only delta.
 func (r *Remote) recordPushedInbound(ib *model.Inbound) {
 	fp := wireFingerprint(wireInbound(ib, r.node.Id))
 	r.mu.Lock()
@@ -495,8 +653,11 @@ func (r *Remote) AdvancePushedInbound(prevIb, ib *model.Inbound) {
 	prevFP := wireFingerprint(wireInbound(prevIb, r.node.Id))
 	nextFP := wireFingerprint(wireInbound(ib, r.node.Id))
 	r.mu.Lock()
-	if r.pushedFP[ib.Tag] == prevFP {
-		r.pushedFP[ib.Tag] = nextFP
+	for _, key := range r.tagAliases(ib.Tag) {
+		if r.pushedFP[key] == prevFP {
+			r.pushedFP[key] = nextFP
+			break
+		}
 	}
 	r.mu.Unlock()
 }
