@@ -1,0 +1,38 @@
+name: Upstream drift
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check MHSanaei/3x-ui main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/MHSanaei/3x-ui.git
+          git fetch --no-tags upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo 'Fork main contains the current upstream main.'
+            exit 0
+          fi
+
+          echo '::error title=Upstream update available::MHSanaei/3x-ui:main has commits that are not in this fork.'
+          git log --oneline --no-decorate HEAD..upstream/main
+          exit 1
