@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,14 +12,155 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 )
 
+func writeInboundList(t *testing.T, w http.ResponseWriter, inbounds ...*model.Inbound) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inbounds}); err != nil {
+		t.Fatalf("encode inbound list: %v", err)
+	}
+}
+
+func TestRemoteInboundListSeedsFingerprintAfterMasterRestart(t *testing.T) {
+	var inboundUpdates atomic.Int32
+	remoteIb := &model.Inbound{
+		Id: 7, Tag: "in-cold", Protocol: model.VLESS, Port: 443, Enable: true,
+		Settings: `{"clients":[{"id":"11111111-1111-1111-1111-111111111111","email":"a@x","enable":true}]}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/panel/api/inbounds/list") {
+			writeInboundList(t, w, remoteIb)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/panel/api/inbounds/update/") {
+			inboundUpdates.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer srv.Close()
+
+	r := NewRemote(nodeForPlainServer(t, srv, "verify", "tok"), nil)
+	if _, err := r.ListRemoteTags(context.Background()); err != nil {
+		t.Fatalf("ListRemoteTags: %v", err)
+	}
+	desired := *remoteIb
+	if pushed, err := r.ReconcileInbound(context.Background(), &desired, true); err != nil || pushed {
+		t.Fatalf("reconcile after restart: pushed=%v err=%v, want skip", pushed, err)
+	}
+	if got := inboundUpdates.Load(); got != 0 {
+		t.Fatalf("full inbound updates=%d, want 0", got)
+	}
+}
+
+func TestReconcileInboundAppliesClientOnlyDriftWithoutFullUpdate(t *testing.T) {
+	var inboundUpdates atomic.Int32
+	var clientUpdates atomic.Int32
+	remoteIb := &model.Inbound{
+		Id: 7, Tag: "in-client-delta", Protocol: model.VLESS, Port: 443, Enable: true,
+		Settings: `{"clients":[{"id":"11111111-1111-1111-1111-111111111111","email":"a@x","enable":true}]}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/panel/api/inbounds/list"):
+			writeInboundList(t, w, remoteIb)
+			return
+		case strings.Contains(r.URL.Path, "/panel/api/inbounds/update/"):
+			inboundUpdates.Add(1)
+		case strings.Contains(r.URL.Path, "/panel/api/clients/update/"):
+			clientUpdates.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer srv.Close()
+
+	r := NewRemote(nodeForPlainServer(t, srv, "verify", "tok"), nil)
+	if _, err := r.ListRemoteTags(context.Background()); err != nil {
+		t.Fatalf("ListRemoteTags: %v", err)
+	}
+	desired := *remoteIb
+	desired.Settings = `{"clients":[{"id":"11111111-1111-1111-1111-111111111111","email":"a@x","enable":false}]}`
+	if pushed, err := r.ReconcileInbound(context.Background(), &desired, true); err != nil || !pushed {
+		t.Fatalf("client-only reconcile: pushed=%v err=%v, want client delta", pushed, err)
+	}
+	if got := clientUpdates.Load(); got != 1 {
+		t.Fatalf("client updates=%d, want 1", got)
+	}
+	if got := inboundUpdates.Load(); got != 0 {
+		t.Fatalf("full inbound updates=%d, want 0", got)
+	}
+}
+
+func TestUpdateInboundAppliesAutoDisableWithoutFullUpdate(t *testing.T) {
+	var inboundUpdates atomic.Int32
+	var clientUpdates atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/panel/api/inbounds/update/"):
+			inboundUpdates.Add(1)
+		case strings.Contains(r.URL.Path, "/panel/api/clients/update/"):
+			clientUpdates.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer srv.Close()
+
+	r := NewRemote(nodeForPlainServer(t, srv, "verify", "tok"), nil)
+	oldIb := &model.Inbound{
+		Tag: "in-expiry", Protocol: model.VLESS, Port: 443, Enable: true,
+		Settings: `{"clients":[{"id":"11111111-1111-1111-1111-111111111111","email":"expired@x","enable":true}]}`,
+	}
+	newIb := *oldIb
+	newIb.Settings = `{"clients":[{"id":"11111111-1111-1111-1111-111111111111","email":"expired@x","enable":false}]}`
+	r.cacheSet(oldIb.Tag, 7)
+	if err := r.UpdateInbound(context.Background(), oldIb, &newIb); err != nil {
+		t.Fatalf("UpdateInbound client-only disable: %v", err)
+	}
+	if got := clientUpdates.Load(); got != 1 {
+		t.Fatalf("client updates=%d, want 1", got)
+	}
+	if got := inboundUpdates.Load(); got != 0 {
+		t.Fatalf("full inbound updates=%d, want 0", got)
+	}
+}
+
+func TestUpdateInboundKeepsFullPushForNonClientChange(t *testing.T) {
+	var inboundUpdates atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/panel/api/inbounds/update/") {
+			inboundUpdates.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer srv.Close()
+
+	r := NewRemote(nodeForPlainServer(t, srv, "verify", "tok"), nil)
+	oldIb := &model.Inbound{Tag: "in-port", Protocol: model.VLESS, Port: 443, Enable: true, Settings: `{"clients":[]}`}
+	newIb := *oldIb
+	newIb.Port = 8443
+	r.cacheSet(oldIb.Tag, 7)
+	if err := r.UpdateInbound(context.Background(), oldIb, &newIb); err != nil {
+		t.Fatalf("UpdateInbound non-client change: %v", err)
+	}
+	if got := inboundUpdates.Load(); got != 1 {
+		t.Fatalf("full inbound updates=%d, want 1", got)
+	}
+}
+
 // TestReconcileInbound_SkipsUnchanged proves the delta-skip: a second reconcile
 // of an unchanged inbound that the node still reports sends no push, while a
 // content change or an absent-on-node inbound forces a fresh push.
 func TestReconcileInbound_SkipsUnchanged(t *testing.T) {
 	var pushes atomic.Int32
+	var clientMutations atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/panel/api/inbounds/update/") {
 			pushes.Add(1)
+		}
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/panel/api/clients/") {
+			clientMutations.Add(1)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"success":true}`))
@@ -51,16 +193,19 @@ func TestReconcileInbound_SkipsUnchanged(t *testing.T) {
 	if pushed, err := r.ReconcileInbound(context.Background(), ib, true); err != nil || !pushed {
 		t.Fatalf("changed reconcile: pushed=%v err=%v, want push", pushed, err)
 	}
-	if got := pushes.Load(); got != 2 {
-		t.Fatalf("changed reconcile pushes=%d, want 2", got)
+	if got := pushes.Load(); got != 1 {
+		t.Fatalf("changed reconcile full pushes=%d, want 1", got)
+	}
+	if got := clientMutations.Load(); got != 1 {
+		t.Fatalf("changed reconcile client mutations=%d, want 1", got)
 	}
 
 	// Absent on node (e.g. node restarted/lost it) → re-push even if fp matches.
 	if pushed, err := r.ReconcileInbound(context.Background(), ib, false); err != nil || !pushed {
 		t.Fatalf("absent-on-node reconcile: pushed=%v err=%v, want push", pushed, err)
 	}
-	if got := pushes.Load(); got != 3 {
-		t.Fatalf("absent-on-node reconcile pushes=%d, want 3", got)
+	if got := pushes.Load(); got != 2 {
+		t.Fatalf("absent-on-node reconcile pushes=%d, want 2", got)
 	}
 }
 
